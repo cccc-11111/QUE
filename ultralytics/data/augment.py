@@ -1449,6 +1449,8 @@ class RandomHSV:
             return labels
         if self.hgain or self.sgain or self.vgain:
             dtype = img.dtype  # uint8
+            if img.ndim < 3 or img.shape[2] != 3:
+                return labels
 
             r = np.random.uniform(-1, 1, 3) * [self.hgain, self.sgain, self.vgain]  # random gains
             x = np.arange(0, 256, dtype=r.dtype)

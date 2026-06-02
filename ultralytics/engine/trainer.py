@@ -356,6 +356,117 @@ class BaseTrainer:
         self.scheduler.last_epoch = self.start_epoch - 1  # do not move
         self.run_callbacks("on_pretrain_routine_end")
 
+    @staticmethod
+    def _visual_map_image(feature: torch.Tensor, attention: bool = False, size: int = 256) -> np.ndarray:
+        """Convert a CHW feature tensor into a colored HWC uint8 map."""
+        import cv2
+
+        feature = feature.detach().float().cpu()
+        fmap = feature.abs().mean(0).numpy() if attention else feature.mean(0).numpy()
+        lo, hi = np.percentile(fmap, (1, 99))
+        fmap = (fmap - lo) / (hi - lo + 1e-6)
+        fmap = np.clip(fmap * 255, 0, 255).astype(np.uint8)
+        fmap = cv2.resize(fmap, (size, size), interpolation=cv2.INTER_LINEAR)
+        cmap = cv2.COLORMAP_JET if attention else cv2.COLORMAP_VIRIDIS
+        return cv2.applyColorMap(fmap, cmap)
+
+    @staticmethod
+    def _visual_label_image(image: np.ndarray, label: str) -> np.ndarray:
+        """Add a compact label strip above a visualization image."""
+        import cv2
+
+        h, w = image.shape[:2]
+        canvas = np.full((h + 28, w, 3), 255, dtype=np.uint8)
+        canvas[28:] = image
+        cv2.putText(canvas, label, (8, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 1, cv2.LINE_AA)
+        return canvas
+
+    @staticmethod
+    def _batch_image(batch: dict, key: str = "img", sample_idx: int = 0) -> np.ndarray | None:
+        """Convert an image-like tensor from the current batch to a BGR uint8 image."""
+        img = batch.get(key) if isinstance(batch, dict) else None
+        if img is None or img.ndim != 4 or sample_idx >= img.shape[0]:
+            return None
+        img = img[sample_idx].detach().float().cpu()
+        if img.shape[0] == 1:
+            img = img.repeat(3, 1, 1)
+        else:
+            img = img[:3]
+        img = img.clamp(0, 1).mul(255).byte().permute(1, 2, 0).numpy()
+        return img[..., ::-1].copy()
+
+    @staticmethod
+    def _visual_layer_name(module: nn.Module, suffix: str = "") -> str:
+        """Return a filesystem-friendly layer name."""
+        layer_i = getattr(module, "i", "module")
+        module_type = getattr(module, "type", module.__class__.__name__).rsplit(".", 1)[-1]
+        clean_type = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(module_type))
+        return f"layer_{layer_i:02d}_{clean_type}{suffix}" if isinstance(layer_i, int) else f"{layer_i}_{clean_type}{suffix}"
+
+    @staticmethod
+    def _iter_visual_tensors(output, prefix: str = ""):
+        """Yield 4D tensors from nested model outputs."""
+        if isinstance(output, torch.Tensor):
+            if output.ndim == 4 and output.shape[-2] > 1 and output.shape[-1] > 1:
+                yield prefix, output
+        elif isinstance(output, (list, tuple)):
+            for i, item in enumerate(output):
+                next_prefix = f"{prefix}_{i}" if prefix else f"_{i}"
+                yield from BaseTrainer._iter_visual_tensors(item, next_prefix)
+
+    def _register_visual_hooks(self) -> tuple[list, list[tuple[str, torch.Tensor]]]:
+        """Register one-forward hooks on top-level YOLO layers."""
+        captures = []
+        handles = []
+
+        def hook(module, _inputs, output):
+            for suffix, tensor in self._iter_visual_tensors(output):
+                captures.append((self._visual_layer_name(module, suffix), tensor[0].detach().float().cpu()))
+
+        model = unwrap_model(self.model)
+        layers = getattr(model, "model", [])
+        for module in layers:
+            handles.append(module.register_forward_hook(hook))
+        return handles, captures
+
+    def _save_feature_visualizations(
+        self, epoch: int, batch_i: int, batch: dict, captures: list[tuple[str, torch.Tensor]]
+    ) -> None:
+        """Save feature maps and channel-energy attention maps for the current training batch."""
+        import cv2
+
+        if not captures:
+            return
+        sample_idx = 0
+        save_root = (
+            self.save_dir
+            / "feature_visualizations"
+            / f"epoch_{epoch + 1:04d}"
+            / f"batch_{batch_i:04d}"
+            / f"sample_{sample_idx:04d}"
+        )
+        save_root.mkdir(parents=True, exist_ok=True)
+        rgb_image = self._batch_image(batch, "img", sample_idx)
+        if rgb_image is not None:
+            cv2.imwrite(str(save_root / "rgb.png"), rgb_image)
+        depth_image = self._batch_image(batch, "depth_img", sample_idx)
+        if depth_image is not None:
+            cv2.imwrite(str(save_root / "depth.png"), depth_image)
+
+        size = int(getattr(self.args, "feature_visual_size", 256) or 256)
+        for name, feature in captures:
+            layer_dir = save_root / name
+            layer_dir.mkdir(parents=True, exist_ok=True)
+            fm = self._visual_map_image(feature, attention=False, size=size)
+            am = self._visual_map_image(feature, attention=True, size=size)
+            cv2.imwrite(str(layer_dir / "fm.png"), fm)
+            cv2.imwrite(str(layer_dir / "am.png"), am)
+            cv2.imwrite(
+                str(layer_dir / "summary.png"),
+                cv2.hconcat([self._visual_label_image(fm, "feature_map"), self._visual_label_image(am, "attention_map")]),
+            )
+        LOGGER.info(f"Feature visualizations saved to {save_root}")
+
     def _do_train(self):
         """Train the model with the specified world size."""
         if self.world_size > 1:
@@ -416,18 +527,27 @@ class BaseTrainer:
                             x["momentum"] = np.interp(ni, xi, [self.args.warmup_momentum, self.args.momentum])
 
                 # Forward
-                with autocast(self.amp):
-                    batch = self.preprocess_batch(batch)
-                    if self.args.compile:
-                        # Decouple inference and loss calculations for improved compile performance
-                        preds = self.model(batch["img"])
-                        loss, self.loss_items = unwrap_model(self.model).loss(batch, preds)
-                    else:
-                        loss, self.loss_items = self.model(batch)
-                    self.loss = loss.sum()
-                    if RANK != -1:
-                        self.loss *= self.world_size
-                    self.tloss = self.loss_items if self.tloss is None else (self.tloss * i + self.loss_items) / (i + 1)
+                visual_period = int(getattr(self.args, "feature_visual_period", 10) or 0)
+                capture_visuals = RANK in {-1, 0} and i == 0 and visual_period > 0 and (epoch + 1) % visual_period == 0
+                visual_handles, visual_captures = self._register_visual_hooks() if capture_visuals else ([], [])
+                try:
+                    with autocast(self.amp):
+                        batch = self.preprocess_batch(batch)
+                        if self.args.compile:
+                            # Decouple inference and loss calculations for improved compile performance
+                            preds = self.model(batch["img"])
+                            loss, self.loss_items = unwrap_model(self.model).loss(batch, preds)
+                        else:
+                            loss, self.loss_items = self.model(batch)
+                        self.loss = loss.sum()
+                        if RANK != -1:
+                            self.loss *= self.world_size
+                        self.tloss = self.loss_items if self.tloss is None else (self.tloss * i + self.loss_items) / (i + 1)
+                finally:
+                    for handle in visual_handles:
+                        handle.remove()
+                if capture_visuals:
+                    self._save_feature_visualizations(epoch, i, batch, visual_captures)
 
                 # Backward
                 self.scaler.scale(self.loss).backward()

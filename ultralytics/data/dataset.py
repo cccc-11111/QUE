@@ -248,8 +248,20 @@ class YOLODataset(BaseDataset):
 
         depth_root = Path(depth_root)
         depth_files = [p for p in depth_root.rglob("*") if p.is_file()]
+        depth_suffixes = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".npy", ".npz")
+
+        def normalize_depth_stem(stem: str) -> str:
+            stem = stem.lower()
+            for suffix in ("_raw_depth_meter", "_depth_meter", "_raw_depth", "_depth"):
+                if stem.endswith(suffix):
+                    return stem[: -len(suffix)]
+            return stem
+
         depth_index = {p.name.lower(): p for p in depth_files}
         depth_stem_index = {p.stem.lower(): p for p in depth_files}
+        depth_normalized_stem_index = {}
+        for p in depth_files:
+            depth_normalized_stem_index.setdefault(normalize_depth_stem(p.stem), p)
         image_root = Path(self.img_path[0] if isinstance(self.img_path, list) else self.img_path)
         matched = []
         for im_file in self.im_files:
@@ -259,10 +271,13 @@ class YOLODataset(BaseDataset):
                 rel_path = im_path.relative_to(image_root)
                 rel_depth = depth_root / rel_path
                 candidates.append(rel_depth)
-                candidates.extend(rel_depth.with_suffix(s) for s in (".png", ".jpg", ".jpeg"))
+                candidates.extend(rel_depth.with_suffix(s) for s in depth_suffixes)
+                candidates.extend((rel_depth.parent / f"{rel_depth.stem}_raw_depth_meter{s}") for s in depth_suffixes)
+                candidates.extend((rel_depth.parent / f"{rel_depth.stem}_depth{s}") for s in depth_suffixes)
             candidates.append(depth_root / im_path.name)
             candidates.append(depth_index.get(im_path.name.lower()))
             candidates.append(depth_stem_index.get(im_path.stem.lower()))
+            candidates.append(depth_normalized_stem_index.get(im_path.stem.lower()))
             depth_file = next((p for p in candidates if p and p.exists()), None)
             if depth_file is None:
                 raise FileNotFoundError(f"No matching depth image found for {im_file} under {depth_root}")
@@ -284,13 +299,45 @@ class YOLODataset(BaseDataset):
 
     def load_depth_image(self, index: int) -> np.ndarray:
         """Load the aligned depth image for a sample."""
-        flag = cv2.IMREAD_GRAYSCALE if self.depth_channels == 1 else cv2.IMREAD_COLOR
-        depth = cv2.imread(self.depth_files[index], flag)
-        if depth is None:
-            raise FileNotFoundError(f"Depth Image Not Found {self.depth_files[index]}")
+        depth_file = Path(self.depth_files[index])
+        if depth_file.suffix.lower() in {".npy", ".npz"}:
+            loaded = np.load(depth_file)
+            depth = loaded[loaded.files[0]] if isinstance(loaded, np.lib.npyio.NpzFile) else loaded
+            depth = self._normalize_depth_array(depth)
+        else:
+            flag = cv2.IMREAD_GRAYSCALE if self.depth_channels == 1 else cv2.IMREAD_COLOR
+            depth = cv2.imread(str(depth_file), flag)
+            if depth is None:
+                raise FileNotFoundError(f"Depth Image Not Found {depth_file}")
         if depth.ndim == 2:
             depth = depth[..., None]
+        if self.depth_channels == 1 and depth.shape[2] != 1:
+            depth = cv2.cvtColor(depth, cv2.COLOR_BGR2GRAY)[..., None]
+        elif self.depth_channels == 3 and depth.shape[2] == 1:
+            depth = np.repeat(depth, 3, axis=2)
+        elif self.depth_channels and depth.shape[2] != self.depth_channels:
+            depth = depth[..., : self.depth_channels]
         return depth
+
+    @staticmethod
+    def _normalize_depth_array(depth: np.ndarray) -> np.ndarray:
+        """Convert npy/npz metric depth arrays to an image-like uint8 array."""
+        depth = np.asarray(depth)
+        if depth.ndim > 2:
+            depth = np.squeeze(depth)
+        if depth.ndim > 2:
+            depth = depth[..., 0]
+        finite = np.isfinite(depth)
+        if not finite.any():
+            return np.zeros(depth.shape[:2], dtype=np.uint8)
+        valid = depth[finite]
+        if np.issubdtype(depth.dtype, np.floating) or valid.min() < 0 or valid.max() > 255:
+            lo, hi = valid.min(), valid.max()
+            if hi > lo:
+                depth = (np.nan_to_num(depth, nan=lo, posinf=hi, neginf=lo) - lo) * (255.0 / (hi - lo))
+            else:
+                depth = np.zeros_like(depth, dtype=np.float32)
+        return np.clip(depth, 0, 255).astype(np.uint8)
 
     def get_image_and_label(self, index: int) -> dict[str, Any]:
         """Get image, optional depth image, and labels for the dataset index."""

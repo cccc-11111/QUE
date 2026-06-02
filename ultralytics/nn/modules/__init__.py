@@ -76,7 +76,7 @@ from .conv import (
     RepConv,
     SpatialAttention,
 )
-from .bypass import BypassCNN
+from .bypass import BypassCNN, YOLO11sBypassCNN
 from .dino import DINOBackbone
 from .head import (
     OBB,
@@ -182,5 +182,6 @@ __all__ = (
     "WorldDetect",
     "YOLOEDetect",
     "YOLOESegment",
+    "YOLO11sBypassCNN",
     "v10Detect",
 )

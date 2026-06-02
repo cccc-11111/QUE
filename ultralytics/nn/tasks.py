@@ -10,6 +10,7 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
+from modules import AFM, APCNet, TAEM
 from ultralytics.nn.autobackend import check_class_names
 from ultralytics.nn.modules import (
     AIFI,
@@ -67,6 +68,7 @@ from ultralytics.nn.modules import (
     Segment,
     TorchVision,
     WorldDetect,
+    YOLO11sBypassCNN,
     YOLOEDetect,
     YOLOESegment,
     v10Detect,
@@ -410,7 +412,12 @@ class DetectionModel(BaseModel):
 
             self.model.eval()  # Avoid changing batch statistics until training begins
             m.training = True  # Setting it to True to properly return strides
-            m.stride = torch.tensor([s / x.shape[-2] for x in _forward(torch.zeros(1, ch, s, s))])  # forward
+            dummy_input = torch.zeros(1, ch, s, s)
+            bypass = next((layer for layer in self.model if isinstance(layer, (BypassCNN, YOLO11sBypassCNN))), None)
+            if bypass is not None:
+                depth_ch = bypass.stem[0].in_channels if isinstance(bypass, BypassCNN) else bypass.stem.conv.in_channels
+                dummy_input = (dummy_input, torch.zeros(1, depth_ch, s, s))
+            m.stride = torch.tensor([s / x.shape[-2] for x in _forward(dummy_input)])  # forward
             self.stride = m.stride
             self.model.train()  # Set model back to training(default) mode
             m.bias_init()  # only run once
@@ -1621,6 +1628,17 @@ def parse_model(d, ch, verbose=True):
             c2 = args[3] if len(args) > 3 else [256, 512, 1024]
         elif m is BypassCNN:
             c2 = [args[1] * 2, args[1] * 4] if len(args) > 1 else [128, 256]
+        elif m is YOLO11sBypassCNN:
+            c2 = [128, 256, 256, 512]
+        elif m is AFM:
+            c2 = args[0]
+            args = [ch[f[0]], ch[f[1]], *args]
+        elif m is TAEM:
+            c2 = args[0]
+            args = [ch[f[0]], ch[f[1]], *args]
+        elif m is APCNet:
+            c2 = args[0]
+            args = [ch[f], *args]
         elif m is AIFI:
             args = [ch[f], *args]
         elif m in frozenset({HGStem, HGBlock}):

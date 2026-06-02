@@ -222,7 +222,9 @@ class BaseDataset(Dataset):
         """
         im, f, fn = self.ims[i], self.im_files[i], self.npy_files[i]
         if im is None:  # not cached in RAM
-            if fn.exists():  # load npy
+            if Path(f).suffix.lower() in {".npy", ".npz"}:
+                im = self._load_numpy_image(f)
+            elif fn.exists():  # load npy
                 try:
                     im = np.load(fn)
                 except Exception as e:
@@ -253,8 +255,29 @@ class BaseDataset(Dataset):
                     j = self.buffer.pop(0)
                     if self.cache != "ram":
                         self.ims[j], self.im_hw0[j], self.im_hw[j] = None, None, None
+        else:
+            h0, w0 = self.im_hw0[i]
 
-            return im, (h0, w0), im.shape[:2]
+        return im, (h0, w0), im.shape[:2]
+
+    def _load_numpy_image(self, path: str | Path) -> np.ndarray:
+        """Load a npy/npz metric depth array as an image-like array.
+
+        Depth values are clipped to 0-5 meters and scaled to 0-255 so the standard YOLO
+        preprocessing step later maps them back to 0-1 after dividing by 255.
+        """
+        loaded = np.load(path)
+        im = loaded[loaded.files[0]] if isinstance(loaded, np.lib.npyio.NpzFile) else loaded
+        im = np.asarray(im, dtype=np.float32)
+        if im.ndim > 2:
+            im = np.squeeze(im)
+        if im.ndim > 2:
+            im = im[..., 0]
+        im = np.nan_to_num(im, nan=0.0, posinf=0.0, neginf=0.0)
+        im = np.clip(im, 0.0, 5.0) * (255.0 / 5.0)
+        im = im.astype(np.uint8)
+        im = im[..., None]
+        return im if self.channels == 1 else np.repeat(im, 3, axis=2)
 
         return self.ims[i], self.im_hw0[i], self.im_hw[i]
 

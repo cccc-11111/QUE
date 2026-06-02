@@ -875,8 +875,25 @@ class AutoBackend(nn.Module):
         warmup_types = self.pt, self.jit, self.onnx, self.engine, self.saved_model, self.pb, self.triton, self.nn_module
         if any(warmup_types) and (self.device.type != "cpu" or self.triton):
             im = torch.empty(*imgsz, dtype=torch.half if self.fp16 else torch.float, device=self.device)  # input
+            bypass = None
+            if self.pt or self.nn_module:
+                bypass = next(
+                    (m for m in self.model.modules() if m.__class__.__name__ in {"BypassCNN", "YOLO11sBypassCNN"}),
+                    None,
+                )
+            model_input = im
+            if bypass is not None:
+                depth_ch = (
+                    bypass.stem[0].in_channels
+                    if bypass.__class__.__name__ == "BypassCNN"
+                    else bypass.stem.conv.in_channels
+                )
+                depth = torch.empty(
+                    imgsz[0], depth_ch, imgsz[2], imgsz[3], dtype=im.dtype, device=self.device
+                )
+                model_input = (im, depth)
             for _ in range(2 if self.jit else 1):
-                self.forward(im)  # warmup model
+                self.forward(model_input)  # warmup model
                 warmup_boxes = torch.rand(1, 84, 16, device=self.device)  # 16 boxes works best empirically
                 warmup_boxes[:, :4] *= imgsz[-1]
                 non_max_suppression(warmup_boxes)  # warmup NMS

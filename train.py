@@ -3,7 +3,7 @@ from swanlab.integration.ultralytics import add_swanlab_callback
 
 
 if __name__ == "__main__":
-    model = YOLO("F:\YOLO\YOLO_custom\yolo-dinobackbone(convnext)-bypassdepth\config\yolo11-dinov3-seg-P2.yaml")
+    model = YOLO(r"F:\YOLO\YOLO_custom\yolo-dinobackbone(convnext)-bypassdepth\config\yolo11-dinov3-seg-P2.yaml")
 
     add_swanlab_callback(
         model,
@@ -24,6 +24,8 @@ if __name__ == "__main__":
         lr0=0.001,
         lrf=0.01,  #最终学习率比例
         dino_lr0=5e-5, #DINOv3 backbone的初始学习率
+        feature_visual_period=10,
+        feature_visual_size=256,
         project="runs/dinov3",
         name="yolo11-dinov3",
         pretrained=False,
